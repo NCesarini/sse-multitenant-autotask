@@ -13,6 +13,19 @@ import { ApiCallTracker, ApiCallSummary } from '../utils/api-call-tracker.js';
 import { ConcurrencyLimiter } from '../core/rate-limiter.js';
 import type { PaginatedFetchResult } from '../core/paginated-query.js';
 import type { SearchEnrichmentKind } from '../core/cursor-store.js';
+import { PicklistService } from '../utils/picklist.service.js';
+import { WorkloadService, type StatusScope } from '../services/workload.service.js';
+
+/** Parse a positive integer from number or numeric string; undefined otherwise. */
+function parsePositiveInt(value: unknown): number | undefined {
+  const n =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim().length > 0
+        ? Number(value)
+        : NaN;
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
 /**
  * Tool name constants - centralized list of all available tools
  */
@@ -50,6 +63,9 @@ export const TOOL_NAMES = {
   SEARCH_TASKS: 'search_tasks',
   CREATE_TASK: 'create_task',
   UPDATE_TASK: 'update_task',
+
+  // Workload / dashboard tools
+  GET_MY_WORK: 'get_my_work',
   
   // Notes Management
   //SEARCH_TICKET_NOTES: 'search_ticket_notes',
@@ -115,6 +131,7 @@ export const READ_ONLY_TOOLS = [
   TOOL_NAMES.SEARCH_RESOURCES,
   TOOL_NAMES.SEARCH_TIME_ENTRIES,
   TOOL_NAMES.SEARCH_TASKS,
+  TOOL_NAMES.GET_MY_WORK,
   TOOL_NAMES.GET_PROJECT_DETAILS,
   //TOOL_NAMES.GET_TICKET_NOTE,
   //TOOL_NAMES.GET_PROJECT_NOTE,
@@ -176,6 +193,8 @@ export const MODIFY_TOOLS = [
 export class EnhancedAutotaskToolHandler {
   private autotaskService: AutotaskService;
   private mappingService: MappingService | null = null;
+  private picklistService: PicklistService | null = null;
+  private workloadService: WorkloadService | null = null;
   private logger: Logger;
  
 
@@ -244,6 +263,8 @@ export class EnhancedAutotaskToolHandler {
       apiUrl: { type: 'string', description: 'Optional Autotask API URL' },
       sessionId: { type: 'string', description: 'Optional session identifier' },
       impersonationResourceId: { type: 'number', description: 'Optional resource ID to impersonate for write/create/update requests' },
+      currentResourceId: { type: 'number', description: 'Optional Autotask resource ID of the end user ("me"). Accepted in read mode; used by get_my_work. Does not change API attribution.' },
+      currentUserEmail: { type: 'string', description: 'Optional email of the end user; resolved to an Autotask resource when currentResourceId is not provided.' },
       mode: { type: 'string', enum: ['read', 'write'], description: 'Access mode: "read" for read-only operations, "write" for full access (default: write)' }
     },
     required: ['username', 'secret', 'integrationCode']
@@ -430,6 +451,7 @@ export class EnhancedAutotaskToolHandler {
 
     if (kind === 'tickets') {
       await this.prefetchMappingIds(items, ['companyID'], ['assignedResourceID'], tenantContext, tracker);
+      items = await this.attachPicklistLabels('Tickets', items, tenantContext, tracker);
       return Promise.all(
         items.map(async (ticket: any) => {
           const enhanced: any = { ...ticket };
@@ -585,10 +607,11 @@ export class EnhancedAutotaskToolHandler {
         tenantContext,
         tracker
       );
+      items = await this.attachPicklistLabels('Tasks', items, tenantContext, tracker);
       return Promise.all(
         items.map(async (task: any) => {
           const enhanced: any = { ...task };
-          enhanced._enhanced = {};
+          enhanced._enhanced = { ...(task._enhanced ?? {}) };
           if (task.assignedResourceID) {
             try {
               enhanced._enhanced.assignedResourceName =
@@ -902,6 +925,117 @@ export class EnhancedAutotaskToolHandler {
     return this.mappingService;
   }
 
+  /** Per-tenant picklist labels (status/priority ids differ per Autotask tenant). */
+  private getPicklistService(): PicklistService {
+    if (!this.picklistService) {
+      this.picklistService = new PicklistService(this.autotaskService, this.logger);
+    }
+    return this.picklistService;
+  }
+
+  private async getWorkloadService(): Promise<WorkloadService> {
+    if (!this.workloadService) {
+      const mappingService = await this.getMappingService();
+      this.workloadService = new WorkloadService(
+        this.autotaskService,
+        this.getPicklistService(),
+        mappingService,
+        this.logger
+      );
+    }
+    return this.workloadService;
+  }
+
+  /**
+   * Add `statusLabel` / `priorityLabel` from the tenant's picklists.
+   * Best-effort: on metadata failure rows are returned unchanged.
+   */
+  private async attachPicklistLabels(
+    entity: 'Tasks' | 'Tickets',
+    items: any[],
+    tenantContext?: TenantContext,
+    tracker?: ApiCallTracker
+  ): Promise<any[]> {
+    if (items.length === 0) {
+      return items;
+    }
+    const priorityField = entity === 'Tasks' ? 'priorityLabel' : 'priority';
+    try {
+      const picklists = this.getPicklistService();
+      const [statusLabels, priorityLabels] = await Promise.all([
+        picklists.getLabels(entity, 'status', tenantContext, tracker),
+        picklists.getLabels(entity, priorityField, tenantContext, tracker)
+      ]);
+      return items.map((item) => {
+        const enhanced: any = { ...item, _enhanced: { ...(item._enhanced ?? {}) } };
+        if (item.status !== undefined && item.status !== null) {
+          const label = statusLabels.get(String(item.status));
+          if (label) enhanced._enhanced.statusLabel = label;
+        }
+        const rawPriority = item[priorityField];
+        if (rawPriority !== undefined && rawPriority !== null) {
+          const label = priorityLabels.get(String(rawPriority));
+          if (label) enhanced._enhanced.priorityLabel = label;
+        }
+        return enhanced;
+      });
+    } catch (error) {
+      this.logger.warn(`Could not attach ${entity} picklist labels`, {
+        error: error instanceof Error ? error.message : String(error)
+      });
+      return items;
+    }
+  }
+
+  private async getMyWork(
+    args: Record<string, any>,
+    tenantContext?: TenantContext,
+    tracker?: ApiCallTracker
+  ): Promise<McpToolResult> {
+    const workload = await this.getWorkloadService();
+    let resolved;
+    try {
+      resolved = await workload.resolveResource(
+        { resourceId: args.resourceId, email: args.email },
+        tenantContext,
+        tracker
+      );
+    } catch (error) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: error instanceof Error ? error.message : 'Could not resolve resource' }]
+      };
+    }
+
+    if (!resolved.name) {
+      try {
+        const mapping = await this.getMappingService();
+        resolved.name = await mapping.getResourceName(resolved.id, tenantContext, tracker);
+      } catch {
+        // name is cosmetic
+      }
+    }
+
+    const statusScope: StatusScope = args.statusScope === 'all' ? 'all' : 'open';
+    const maxItems = parsePositiveInt(args.maxItems);
+    const result = await workload.getWorkload(
+      resolved,
+      {
+        includeTasks: args.includeTasks !== false,
+        includeTickets: args.includeTickets !== false,
+        includeSecondary: args.includeSecondary !== false,
+        statusScope,
+        ...(typeof args.startDate === 'string' ? { startDate: args.startDate } : {}),
+        ...(typeof args.endDate === 'string' ? { endDate: args.endDate } : {}),
+        ...(maxItems !== undefined ? { maxItems } : {})
+      },
+      tenantContext,
+      tracker
+    );
+
+    return this.createDataResponse(result);
+  }
+
   /**
    * Extract tenant context from tool arguments.
    * Tries `_tenant`, then `tenant`, then `credentials` — uses the first object that has
@@ -947,6 +1081,13 @@ export class EnhancedAutotaskToolHandler {
               ? Number(rawImpersonationResourceId)
               : undefined;
 
+        // "Who is me" — allowed in both modes (does not affect API attribution).
+        const currentResourceId = parsePositiveInt(tenantData.currentResourceId);
+        const currentUserEmail =
+          typeof tenantData.currentUserEmail === 'string' && tenantData.currentUserEmail.trim().length > 0
+            ? tenantData.currentUserEmail.trim()
+            : undefined;
+
         const tenantContext: TenantContext = {
           tenantId: tenantData.tenantId || `tenant_${credentials.username}`,
           credentials,
@@ -954,6 +1095,8 @@ export class EnhancedAutotaskToolHandler {
           ...(impersonationResourceId !== undefined && Number.isFinite(impersonationResourceId)
             ? { impersonationResourceId }
             : {}),
+          ...(currentResourceId !== undefined ? { currentResourceId } : {}),
+          ...(currentUserEmail !== undefined ? { currentUserEmail } : {}),
           mode
         };
 
@@ -1291,7 +1434,7 @@ export class EnhancedAutotaskToolHandler {
                 },
                 status: {
                   type: 'number',
-                  description: 'Filter by ticket status ID to focus on tickets in specific workflow stages. Values: 1=New (just created, not assigned), 2=In Progress (actively being worked), 3=Customer Reply Needed (waiting for customer response), 4=Waiting Customer (customer action required), 5=Complete (resolved and closed), 8=On Hold (temporarily suspended), 9=Escalate (needs management attention), 29=Waiting Materials (pending parts/resources). Critical for workload management and SLA tracking.'
+                  description: 'Filter by ticket status ID. Status IDs are tenant-specific picklist values (commonly 1=New, 5=Complete, but most tenants add custom statuses); each returned row includes _enhanced.statusLabel with this tenant\'s label. Omit to get all non-complete tickets.'
                 },
                 priority: {
                   type: 'number',
@@ -1729,7 +1872,7 @@ export class EnhancedAutotaskToolHandler {
           },
           status: {
             type: 'number',
-            description: 'Filter by task status. Values: 1=New (not started), 2=In Progress (actively worked), 3=Complete (finished), 4=Canceled, 5=On Hold. Use to focus on active tasks or review completed work. Critical for task management and progress tracking.'
+            description: 'Filter by task status ID. Status IDs are tenant-specific picklist values (only 5=Complete is a fixed system value); each returned row includes _enhanced.statusLabel with this tenant\'s label. Run once without status to discover the IDs in use.'
           },
           priorityLabel: {
             type: 'string',
@@ -1767,6 +1910,49 @@ export class EnhancedAutotaskToolHandler {
             type: 'number',
             description: 'Optional maximum merged rows for this call. Omit to use server defaults (env AT_MAX_*).',
             minimum: 1
+          }
+        }
+      ),
+
+      // Workload dashboard
+      EnhancedAutotaskToolHandler.createTool(
+        'get_my_work',
+        'Workload for one technician in a single call: their project tasks AND service tickets (primary and, by default, secondary assignments) with tenant-specific status/priority labels and server-computed hours — plannedHours (estimate), workedHours (all resources), workedHoursMine, remainingHours, percentComplete, isOverdue, isOverBudget — plus a summary by type and by status. Use this (not search_tasks + search_time_entries) for "my tasks", "my workload", "hours planned/worked/left", or dashboards. Resource defaults to the calling user (tenant.currentResourceId / currentUserEmail); pass resourceId or email to look at someone else. If dataComplete=false, totals are partial — see warnings.',
+        'read',
+        {
+          resourceId: {
+            type: 'number',
+            description: 'Autotask resource ID. Optional: defaults to the calling user from tenant context.'
+          },
+          email: {
+            type: 'string',
+            description: 'Resource email, used to find the resource when resourceId is not given.'
+          },
+          includeTasks: { type: 'boolean', default: true, description: 'Include project tasks (default true).' },
+          includeTickets: { type: 'boolean', default: true, description: 'Include service tickets (default true).' },
+          includeSecondary: {
+            type: 'boolean',
+            default: true,
+            description: 'Also include items where the resource is a secondary resource (default true).'
+          },
+          statusScope: {
+            type: 'string',
+            enum: ['open', 'all'],
+            default: 'open',
+            description: '"open" (default) excludes completed items using the tenant\'s status picklist; "all" includes them.'
+          },
+          startDate: {
+            type: 'string',
+            description: 'Optional YYYY-MM-DD. Adds workedHoursInPeriod / workedHoursMineInPeriod for time entries on or after this date. Lifetime totals are always returned.'
+          },
+          endDate: {
+            type: 'string',
+            description: 'Optional YYYY-MM-DD (inclusive). Upper bound for the *InPeriod hour columns.'
+          },
+          maxItems: {
+            type: 'number',
+            minimum: 1,
+            description: 'Optional cap on primary tasks/tickets fetched per type. Omit for server defaults.'
           }
         }
       ),
@@ -3389,6 +3575,11 @@ export class EnhancedAutotaskToolHandler {
           result = await this.continuePaginatedQuery(args, tenantContext, tracker);
           break;
 
+        case 'get_my_work':
+          this.logger.info(`📋 Executing get_my_work`, { toolCallId });
+          result = await this.getMyWork(args, tenantContext, tracker);
+          break;
+
         case 'query_entity':
           this.logger.info(`🔍 Executing query_entity`, { toolCallId });
           result = await this.queryEntity(args, tenantContext, tracker);
@@ -3884,7 +4075,7 @@ export class EnhancedAutotaskToolHandler {
 
       const unusedFilters: string[] = [];
       if (!args.searchTerm) unusedFilters.push('searchTerm (ticket number or title)');
-      if (args.status === undefined) unusedFilters.push('status (1=New, 2=In Progress, 5=Complete, etc)');
+      if (args.status === undefined) unusedFilters.push('status (tenant-specific id; see _enhanced.statusLabel)');
       if (args.priority === undefined) unusedFilters.push('priority (1=Critical, 2=High, 3=Medium, 4=Low)');
       if (!args.companyID) unusedFilters.push('companyID (filter by specific customer)');
       if (!args.assignedResourceID) unusedFilters.push('assignedResourceID (filter by technician)');

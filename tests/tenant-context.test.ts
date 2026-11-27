@@ -48,4 +48,51 @@ describe('EnhancedAutotaskToolHandler tenant context', () => {
     expect(tenantContext.mode).toBe('write');
     expect(tenantContext.impersonationResourceId).toBe(29683316);
   });
+
+  it('accepts currentResourceId / currentUserEmail in read mode', () => {
+    const handler = createHandler();
+
+    const tenantContext = (handler as any).extractTenantContext({
+      tenant: {
+        tenantId: 'tenant-1',
+        username: 'api@example.com',
+        secret: 'secret',
+        integrationCode: 'code',
+        mode: 'read',
+        currentResourceId: '29683316',
+        currentUserEmail: '  jane@msp.com '
+      }
+    });
+
+    expect(tenantContext.mode).toBe('read');
+    expect(tenantContext.impersonationResourceId).toBeUndefined();
+    expect(tenantContext.currentResourceId).toBe(29683316);
+    expect(tenantContext.currentUserEmail).toBe('jane@msp.com');
+  });
+
+  it('drops invalid currentResourceId values', () => {
+    const handler = createHandler();
+
+    for (const bad of ['abc', 0, -4, 1.5, '']) {
+      const tenantContext = (handler as any).extractTenantContext({
+        tenant: { username: 'u', secret: 's', integrationCode: 'c', mode: 'read', currentResourceId: bad }
+      });
+      expect(tenantContext.currentResourceId).toBeUndefined();
+    }
+  });
+
+  it('exposes get_my_work as a read-mode tool', async () => {
+    const handler = createHandler();
+    const tools = await handler.listTools({
+      tenantId: 't',
+      credentials: { username: 'u', secret: 's', integrationCode: 'c' },
+      mode: 'read'
+    });
+    const tool = tools.find((t) => t.name === 'get_my_work');
+    expect(tool).toBeDefined();
+    expect(tool?.operationType).toBe('read');
+    expect(Object.keys(tool!.inputSchema.properties)).toEqual(
+      expect.arrayContaining(['resourceId', 'email', 'statusScope', 'startDate', 'endDate', '_tenant'])
+    );
+  });
 });

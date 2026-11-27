@@ -80,8 +80,47 @@ In multi-tenant mode, all tool calls must include a `_tenant` parameter with the
 | `integrationCode` | Yes | Autotask integration code |
 | `apiUrl` | No | Tenant-specific API URL (uses default if not provided) |
 | `sessionId` | No | Optional session identifier for tracking |
+| `mode` | No | `read` (only read tools listed/allowed) or `write` (default) |
+| `impersonationResourceId` | No | Resource to impersonate for create/update attribution. **Ignored in `read` mode.** |
+| `currentResourceId` | No | Autotask resource ID of the end user ("me"). Accepted in **both** modes; never changes API attribution. Used by `get_my_work`. |
+| `currentUserEmail` | No | End user's email; resolved to a resource (cached per tenant) when `currentResourceId` is absent. |
 
 *If `tenantId` is not provided, it will be auto-generated as `tenant_{username}`
+
+### Status and priority labels
+
+Autotask status / priority IDs are **tenant-specific picklists** (only `5 = Complete` is a fixed system value). `search_tickets`, `search_tasks` and `continue_query` add `_enhanced.statusLabel` / `_enhanced.priorityLabel` from the caller tenant's `entityInformation/fields`, cached per tenant (credential hash, 30 min TTL, LRU over 50 tenants).
+
+### Workload dashboard (`get_my_work`)
+
+One read call returns a technician's project **tasks and service tickets** (primary + secondary assignments) with server-computed hours, so a dashboard can be re-run deterministically.
+
+"Me" is resolved in this order: `resourceId` arg → `_tenant.currentResourceId` → `_tenant.impersonationResourceId` (write mode only) → `email` arg / `_tenant.currentUserEmail` lookup.
+
+| Arg | Default | Notes |
+|-----|---------|-------|
+| `resourceId` / `email` | caller | Look at another technician |
+| `includeTasks` / `includeTickets` / `includeSecondary` | `true` | |
+| `statusScope` | `open` | `open` excludes statuses labelled Complete/Closed/Done in this tenant |
+| `startDate` / `endDate` | none | `YYYY-MM-DD`; adds `workedHoursInPeriod` / `workedHoursMineInPeriod`. Lifetime totals are always returned. |
+| `maxItems` | server budget | Caps primary tasks/tickets per type (never time entries) |
+
+Each row has `type`, `number`, `title`, `projectName`, `companyName`, `statusLabel`, `priorityLabel`, `dueDate`, `plannedHours` (estimate), `workedHours` (all resources), `workedHoursMine`, `remainingHours` (Autotask's task `remainingHours` when set, else `max(planned − worked, 0)`), `percentComplete`, `isOverdue`, `isOverBudget`. `summary` has totals by type and by status, plus overdue / over-budget / unestimated counts. If `dataComplete` is `false`, a pagination budget was hit, so totals are partial; see `warnings`.
+
+Time entries are fetched with `taskID in [...]` / `ticketID in [...]` in batches of 200 ids, not one call per item. Every query follows Autotask's `nextPageUrl` server-side. If a batch exceeds the per-query budget (`AT_MAX_ITEMS_PER_QUERY` / `AT_MAX_PAGES_PER_QUERY` / `AT_MAX_QUERY_MS`), it is split in half and re-queried until each half completes, so hours stay exact. Only a single item that alone exceeds the budget is reported as partial. Cursors from cut-off internal queries are discarded so they don't evict the caller's `continue_query` cursors.
+
+```javascript
+await mcpClient.callTool({
+  name: 'get_my_work',
+  arguments: {
+    startDate: '2026-11-01',
+    endDate: '2026-11-30',
+    _tenant: { username, secret, integrationCode, mode: 'read', currentResourceId: 29683316 }
+  }
+});
+```
+
+> **Darcy dependency:** `darcy-server/app/agents_and_tools/mcp_tool.py` `_prepare_arguments` currently sends no user identity in read mode. It should also send `currentResourceId` (from `impersonation_resource_id`) and/or `currentUserEmail` on every call. Until it does, `get_my_work` needs an explicit `resourceId` or `email`.
 
 ### Pagination cursors (`continue_query`)
 
@@ -106,6 +145,9 @@ All standard Autotask MCP tools support the `_tenant` parameter:
 #### Ticket Operations
 - `search_tickets` - Search tickets with tenant credentials
 - `create_ticket` - Create ticket for specific tenant
+
+#### Workload
+- `get_my_work` - Tasks + tickets for a technician with planned/worked/remaining hours (see above)
 
 #### Utility Operations
 - `test_connection` - Test tenant's Autotask API connectivity

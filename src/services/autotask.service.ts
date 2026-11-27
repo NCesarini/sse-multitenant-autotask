@@ -35,6 +35,7 @@ import {
   type PaginatedQueryClientProvider,
   type PaginatedFetchResult
 } from '../core/paginated-query.js';
+import type { FieldInfo } from '../adapters/autotask-adapter.interface.js';
 
 
 /** Default rows per Autotask /query POST (max 500). Pagination merges multiple pages server-side. */
@@ -138,6 +139,40 @@ export class AutotaskService implements PaginatedQueryClientProvider {
       maxItems,
       continuation
     );
+  }
+
+  /**
+   * Field metadata (incl. picklistValues) for an entity: GET /{Entity}/entityInformation/fields.
+   * Used by PicklistService to resolve tenant-specific status/priority labels.
+   */
+  async getEntityFieldInfo(
+    entity: string,
+    tenantContext?: TenantContext,
+    tracker?: ApiCallTracker
+  ): Promise<FieldInfo[]> {
+    const startTime = Date.now();
+    const client = (await this.getClientForTenant(tenantContext)) as unknown as Record<
+      string,
+      { fieldInfo?: () => Promise<{ fields?: FieldInfo[] }> }
+    >;
+    const entityApi = client[entity];
+    if (!entityApi?.fieldInfo) {
+      throw new Error(`Entity ${entity} does not support fieldInfo()`);
+    }
+    try {
+      const result = await entityApi.fieldInfo();
+      tracker?.recordApiCall(entity, 'fieldInfo', Date.now() - startTime);
+      return result?.fields ?? [];
+    } catch (error) {
+      tracker?.recordApiCall(entity, 'fieldInfo', Date.now() - startTime, { error: true });
+      this.logger.error(`Failed to get field info for ${entity}:`, error);
+      throw error;
+    }
+  }
+
+  /** Drop a continuation cursor that will never be handed to a client (internal aggregations). */
+  discardCursor(cursor: string): void {
+    this.cursorStore.delete(cursor);
   }
 
   /** Resume MCP cursor pagination (see tool `continue_query`). */

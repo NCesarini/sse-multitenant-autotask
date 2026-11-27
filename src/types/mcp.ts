@@ -34,6 +34,14 @@ export interface TenantContext {
   sessionId?: string;
   // User impersonation for write attribution (not used for read-only queries)
   impersonationResourceId?: number;
+  /**
+   * Autotask resource ID of the end user on whose behalf the call is made.
+   * Unlike impersonationResourceId this is accepted in read mode too: it never
+   * changes API attribution, it only answers "who is me" for tools like get_my_work.
+   */
+  currentResourceId?: number;
+  /** Email of the end user; resolved to a resource ID when currentResourceId is absent. */
+  currentUserEmail?: string;
   // Access mode - restricts what operations this tenant can perform
   mode?: 'read' | 'write';
 }
